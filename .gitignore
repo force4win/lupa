@@ -1,0 +1,12 @@
+# Compilaciones de Cargo
+/target/
+
+# Estado local de Visual Studio
+/.vs/
+
+# Archivos generados por el Explorador de Windows
+[Tt]humbs.db
+[Dd]esktop.ini
+
+# Copias de seguridad de rustfmt
+**/*.rs.bk
