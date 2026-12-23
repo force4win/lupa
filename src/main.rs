@@ -1,10 +1,15 @@
+mod config;
+mod paint;
 mod state;
+mod theme;
+use paint::{PanelPaintArgs, BTN_CLOSE, BTN_CONTRAST, BTN_PRIMARY, BTN_THEME};
 use state::{Command, Mode, RectPx};
 use std::{
     cell::Cell,
     mem::size_of,
     ptr::{null, null_mut},
 };
+use theme::{ModeLabel, Theme};
 use windows_sys::{
     core::w,
     Win32::{
@@ -14,7 +19,6 @@ use windows_sys::{
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Magnification::*, WindowsAndMessaging::*},
     },
 };
-const CLOSE_BUTTON_ID: usize = 101;
 type Result<T> = std::result::Result<T, String>;
 fn checked(ok: i32, action: &str) -> Result<()> {
     if ok == 0 {
@@ -26,47 +30,217 @@ fn checked(ok: i32, action: &str) -> Result<()> {
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
-thread_local! {static SELECTION:Cell<RectPx>=Cell::default();}
+thread_local! {
+    static SELECTION: Cell<RectPx> = Cell::default();
+    static THEME: Cell<Theme> = Cell::new(Theme::Signal);
+    static HOVER: Cell<i32> = Cell::new(0);
+    static ENHANCED: Cell<bool> = Cell::new(true);
+    static MODE: Cell<Mode> = Cell::new(Mode::Idle);
+}
+
+unsafe fn mode_label() -> ModeLabel {
+    match MODE.get() {
+        Mode::Idle => ModeLabel::Idle,
+        Mode::Sampling => ModeLabel::Sampling,
+        Mode::Magnifying => ModeLabel::Magnifying,
+    }
+}
+
+/// Undocumented user32 helper used for the Glass theme's blur-behind panel.
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: i32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: i32,
+}
+#[repr(C)]
+struct WcaData {
+    attrib: u32,
+    data: *mut core::ffi::c_void,
+    size: usize,
+}
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(HWND, *mut WcaData) -> i32;
+
+fn set_glass_blur(hwnd: HWND, enable: bool) {
+    unsafe {
+        let user = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(w!("user32.dll"));
+        if user.is_null() {
+            return;
+        }
+        let sym = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            user,
+            b"SetWindowCompositionAttribute\0".as_ptr(),
+        );
+        let Some(sym) = sym else {
+            return;
+        };
+        let set_attr: SetWindowCompositionAttributeFn = std::mem::transmute(sym);
+        let mut accent = AccentPolicy {
+            accent_state: if enable { 3 } else { 0 }, // ACCENT_ENABLE_BLURBEHIND
+            accent_flags: 2,
+            gradient_color: if enable { 0xCC1C1E2A } else { 0 },
+            animation_id: 0,
+        };
+        let mut data = WcaData {
+            attrib: 19, // WCA_ACCENT_POLICY
+            data: &mut accent as *mut _ as *mut _,
+            size: size_of::<AccentPolicy>(),
+        };
+        set_attr(hwnd, &mut data);
+    }
+}
+
+unsafe fn repaint_panel(hwnd: HWND) {
+    InvalidateRect(hwnd, null(), 1);
+}
+
+fn persist_state() {
+    config::save(THEME.get(), ENHANCED.get());
+}
+
+unsafe fn update_overlay_region(hwnd: HWND) {
+    paint::apply_overlay_region(hwnd, SELECTION.get(), GetDpiForWindow(hwnd) as i32);
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
-    if msg == WM_CLOSE || (msg == WM_COMMAND && w == CLOSE_BUTTON_ID && l != 0) {
+    match msg {
+        WM_CLOSE => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_ACTIVATE => {
+            // Keep the control panel above other windows while the session runs.
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        WM_NCHITTEST => {
+            let x = (l as u16) as i16 as i32;
+            let y = ((l >> 16) as u16) as i16 as i32;
+            let mut pt = POINT { x, y };
+            ScreenToClient(hwnd, &mut pt);
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            let layout = paint::panel_layout(dpi);
+            if layout.button_at(pt.x, pt.y).is_none()
+                && pt.y < (48 * dpi + 48) / 96
+                && pt.y >= 0
+                && pt.x >= 0
+                && pt.x < layout.width
+            {
+                return HTCAPTION as isize;
+            }
+            return HTCLIENT as isize;
+        }
+        WM_MOUSEMOVE => {
+            let x = (l as u16) as i16 as i32;
+            let y = ((l >> 16) as u16) as i16 as i32;
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            let layout = paint::panel_layout(dpi);
+            let id = layout.button_at(x, y).unwrap_or(0);
+            if HOVER.get() != id {
+                HOVER.set(id);
+                repaint_panel(hwnd);
+            }
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let x = (l as u16) as i16 as i32;
+            let y = ((l >> 16) as u16) as i16 as i32;
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            let layout = paint::panel_layout(dpi);
+            if let Some(id) = layout.button_at(x, y) {
+                match id {
+                    BTN_PRIMARY => {
+                        PostMessageW(hwnd, WM_APP_COMMAND, 1, 0);
+                    }
+                    BTN_CLOSE => {
+                        PostQuitMessage(0);
+                        return 0;
+                    }
+                    BTN_THEME => {
+                        THEME.set(THEME.get().next());
+                        set_glass_blur(hwnd, THEME.get() == Theme::Glass);
+                        persist_state();
+                        repaint_panel(hwnd);
+                    }
+                    BTN_CONTRAST => {
+                        PostMessageW(hwnd, WM_APP_COMMAND, 100, 0);
+                    }
+                    _ => {}
+                }
+            }
+            return 0;
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            GetClientRect(hwnd, &mut rc);
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old = SelectObject(mem, bmp as _);
+            let args = PanelPaintArgs {
+                theme: THEME.get(),
+                mode: mode_label(),
+                enhanced: ENHANCED.get(),
+                selection: SELECTION.get(),
+                hovered: HOVER.get(),
+                dpi: GetDpiForWindow(hwnd) as i32,
+                _marker: std::marker::PhantomData,
+            };
+            paint::paint_panel(mem, rc, &args);
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+            EndPaint(hwnd, &mut ps);
+            return 0;
+        }
+        _ => {}
+    }
+    if msg == WM_CLOSE || (msg == WM_COMMAND && w == 1 && l != 0) {
         PostQuitMessage(0);
         return 0;
     }
     DefWindowProcW(hwnd, msg, w, l)
 }
+
+/// User-defined message carrying a high-level command from the panel buttons.
+const WM_APP_COMMAND: u32 = WM_APP + 1;
+
 unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
-    if msg != WM_PAINT {
-        return procedure(hwnd, msg, w, l);
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            GetClientRect(hwnd, &mut rc);
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, w, h);
+            let old = SelectObject(mem, bmp as _);
+            let args = crate::paint::OverlayPaintArgs {
+                theme: THEME.get(),
+                dpi: GetDpiForWindow(hwnd) as i32,
+            };
+            crate::paint::paint_overlay(hwnd, mem, SELECTION.get(), &args);
+            BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+            EndPaint(hwnd, &mut ps);
+            return 0;
+        }
+        _ => {}
     }
-    let mut paint = PAINTSTRUCT::default();
-    let dc = BeginPaint(hwnd, &mut paint);
-    FillRect(dc, &paint.rcPaint, GetStockObject(BLACK_BRUSH) as _);
-    let r = SELECTION.get();
-    let mut origin = POINT { x: r.x, y: r.y };
-    ScreenToClient(hwnd, &mut origin);
-    let frame = RECT {
-        left: origin.x,
-        top: origin.y,
-        right: origin.x + r.width,
-        bottom: origin.y + r.height,
-    };
-    FrameRect(dc, &frame, GetStockObject(WHITE_BRUSH) as _);
-    let label = wide(&format!(
-        "{} x {} px   Ctrl+W: ampliar   Esc: cancelar",
-        r.width, r.height
-    ));
-    SetTextColor(dc, 0xffffff);
-    SetBkColor(dc, 0);
-    TextOutW(
-        dc,
-        origin.x.max(0),
-        (origin.y - 22).max(0),
-        label.as_ptr(),
-        label.len() as i32 - 1,
-    );
-    EndPaint(hwnd, &paint);
-    0
+    procedure(hwnd, msg, w, l)
 }
+
 struct Window(HWND);
 impl Drop for Window {
     fn drop(&mut self) {
@@ -87,8 +261,8 @@ unsafe fn window(
         class,
         wide(title).as_ptr(),
         style,
-        if parent.is_null() { CW_USEDEFAULT } else { 0 },
-        0,
+        if parent.is_null() { 24 } else { 0 },
+        if parent.is_null() { 24 } else { 0 },
         630,
         105,
         parent,
@@ -268,16 +442,20 @@ unsafe fn run() -> Result<()> {
     )?;
     checked(MagInitialize(), "Iniciar lupa nativa")?;
     let _mag = Mag;
+    let hinstance = GetModuleHandleW(null());
+    // Resource ID 1 is the icon derived from assets/icon5.png (see build.rs).
+    let app_icon = LoadIconW(hinstance, 1 as _);
     for (class, proc) in [
         (w!("LupaHost"), procedure as WindowProc),
         (w!("LupaSelector"), overlay_proc as WindowProc),
     ] {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(proc),
-            hInstance: GetModuleHandleW(null()),
+            hInstance: hinstance,
             lpszClassName: class,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: GetStockObject(BLACK_BRUSH) as _,
+            hIcon: app_icon,
+            hbrBackground: null_mut(),
             ..Default::default()
         };
         checked(RegisterClassW(&wc) as i32, "Registrar ventana")?;
@@ -285,47 +463,35 @@ unsafe fn run() -> Result<()> {
     let launcher = window(
         w!("LupaHost"),
         "Control de Lupa",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        0,
+        WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+        WS_EX_APPWINDOW,
         null_mut(),
     )?;
-    let help = window(
-        w!("STATIC"),
-        "Ctrl+Q  Seleccionar\r\nCtrl+W  Ampliar",
-        WS_CHILD | WS_VISIBLE,
-        0,
-        launcher.0,
-    )?;
-    let close = window(
-        w!("BUTTON"),
-        "Cerrar Lupa",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        0,
-        launcher.0,
-    )?;
-    SetWindowLongPtrW(close.0, GWLP_ID, CLOSE_BUTTON_ID as isize);
     let dpi = GetDpiForWindow(launcher.0) as i32;
-    let px = |dip: i32| (dip * dpi + 48) / 96;
+    let layout = paint::panel_layout(dpi);
+    // Park the panel in the lower-left of the work area so it never covers the cursor work.
+    let mut work = RECT::default();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
+    let panel_x = work.left + (16 * dpi + 48) / 96;
+    let panel_y = work.bottom - layout.height - (16 * dpi + 48) / 96;
     checked(
         SetWindowPos(
             launcher.0,
             HWND_TOPMOST,
-            0,
-            0,
-            px(320),
-            px(100),
-            SWP_NOMOVE | SWP_NOACTIVATE,
+            panel_x,
+            panel_y,
+            layout.width,
+            layout.height,
+            SWP_NOACTIVATE,
         ),
         "Dimensionar panel",
     )?;
-    checked(
-        MoveWindow(help.0, px(8), px(6), px(160), px(45), 1),
-        "Mostrar instrucciones",
-    )?;
-    checked(
-        MoveWindow(close.0, px(176), px(7), px(122), px(38), 1),
-        "Mostrar botón de cierre",
-    )?;
+    set_glass_blur(launcher.0, THEME.get() == Theme::Glass);
+    if !app_icon.is_null() {
+        SendMessageW(launcher.0, WM_SETICON, ICON_BIG as usize, app_icon as isize);
+        SendMessageW(launcher.0, WM_SETICON, ICON_SMALL as usize, app_icon as isize);
+    }
+
     let overlay = window(
         w!("LupaSelector"),
         "Seleccionar",
@@ -340,6 +506,12 @@ unsafe fn run() -> Result<()> {
         WS_EX_LAYERED | WS_EX_TOOLWINDOW,
         null_mut(),
     )?;
+    for hwnd in [overlay.0, output.0] {
+        if !app_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, app_icon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, app_icon as isize);
+        }
+    }
     checked(
         SetLayeredWindowAttributes(overlay.0, 0, 145, LWA_ALPHA),
         "Transparencia",
@@ -358,8 +530,12 @@ unsafe fn run() -> Result<()> {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
     );
-    let mut enhanced = true;
+    let appearance = config::load();
+    THEME.set(appearance.theme);
+    let mut enhanced = appearance.enhanced;
+    ENHANCED.set(enhanced);
     let mut mode = Mode::Idle;
+    MODE.set(Mode::Idle);
     let mut area = RECT::default();
     let mut drag = None::<Drag>;
     let mut view = None::<Window>;
@@ -378,9 +554,24 @@ unsafe fn run() -> Result<()> {
                 if !ctrl && m.wParam == 0x43 {
                     if let Some(v) = &view {
                         match set_contrast(v.0, !enhanced) {
-                            Ok(()) => enhanced = !enhanced,
+                            Ok(()) => {
+                                enhanced = !enhanced;
+                                ENHANCED.set(enhanced);
+                                persist_state();
+                                repaint_panel(launcher.0);
+                            }
                             Err(error) => eprintln!("{error}"),
                         }
+                    }
+                }
+                if !ctrl && (m.wParam == 0x54) {
+                    THEME.set(THEME.get().next());
+                    set_glass_blur(launcher.0, THEME.get() == Theme::Glass);
+                    persist_state();
+                    repaint_panel(launcher.0);
+                    if mode == Mode::Sampling {
+                        update_overlay_region(overlay.0);
+                        InvalidateRect(overlay.0, null(), 1);
                     }
                 }
                 command = match (ctrl, m.wParam) {
@@ -390,6 +581,36 @@ unsafe fn run() -> Result<()> {
                     (false, 114) if mode == Mode::Magnifying => Some(Command::Cancel),
                     _ => None,
                 };
+            }
+        }
+        if m.message == WM_APP_COMMAND {
+            if m.wParam == 100 {
+                // contrast toggle from panel
+                if let Some(v) = &view {
+                    match set_contrast(v.0, !enhanced) {
+                        Ok(()) => {
+                            enhanced = !enhanced;
+                            ENHANCED.set(enhanced);
+                            persist_state();
+                            repaint_panel(launcher.0);
+                        }
+                        Err(error) => eprintln!("{error}"),
+                    }
+                } else {
+                    enhanced = !enhanced;
+                    ENHANCED.set(enhanced);
+                    persist_state();
+                    repaint_panel(launcher.0);
+                }
+            } else {
+                // Button-driven select: map primary action by mode
+                let cmd = match mode {
+                    Mode::Idle => Some(Command::Select),
+                    Mode::Sampling if SELECTION.get().valid() => Some(Command::Zoom),
+                    Mode::Sampling => Some(Command::Select),
+                    Mode::Magnifying => Some(Command::Select),
+                };
+                command = cmd;
             }
         }
         if m.message == WM_TIMER && m.hwnd == output.0 {
@@ -415,6 +636,8 @@ unsafe fn run() -> Result<()> {
             if let Some(d) = &drag {
                 SELECTION.set(d.rect(p));
                 InvalidateRect(overlay.0, null(), 0);
+                update_overlay_region(overlay.0);
+                repaint_panel(launcher.0);
             }
             if m.message == WM_LBUTTONUP {
                 ReleaseCapture();
@@ -449,6 +672,7 @@ unsafe fn run() -> Result<()> {
                     position(overlay.0, area)?;
                     ShowWindow(overlay.0, SW_SHOW);
                     SetForegroundWindow(overlay.0);
+                    update_overlay_region(overlay.0);
                     InvalidateRect(overlay.0, null(), 1);
                 }
                 if next == Mode::Magnifying {
@@ -478,6 +702,8 @@ unsafe fn run() -> Result<()> {
                     );
                 }
                 mode = next;
+                MODE.set(mode);
+                repaint_panel(launcher.0);
             }
         }
         TranslateMessage(&m);
