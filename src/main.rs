@@ -180,7 +180,30 @@ impl Drag {
         )
     }
 }
-unsafe fn start_output(output: HWND, panel: HWND, area: RECT, r: RectPx) -> Result<Window> {
+// Keep middle gray stable while increasing the separation between tones.
+fn contrast_effect(enhanced: bool) -> MAGCOLOREFFECT {
+    let gain = if enhanced { 1.08 } else { 1.0 };
+    let offset = (1.0 - gain) * 0.5;
+    MAGCOLOREFFECT {
+        transform: [
+            gain, 0., 0., 0., 0., 0., gain, 0., 0., 0., 0., 0., gain, 0., 0., 0., 0., 0., 1., 0.,
+            offset, offset, offset, 0., 1.,
+        ],
+    }
+}
+unsafe fn set_contrast(view: HWND, enhanced: bool) -> Result<()> {
+    checked(
+        MagSetColorEffect(view, &mut contrast_effect(enhanced)),
+        "Ajustar contraste",
+    )
+}
+unsafe fn start_output(
+    output: HWND,
+    panel: HWND,
+    area: RECT,
+    r: RectPx,
+    enhanced: bool,
+) -> Result<Window> {
     position(output, area)?;
     checked(
         SetWindowDisplayAffinity(output, WDA_EXCLUDEFROMCAPTURE),
@@ -221,6 +244,7 @@ unsafe fn start_output(output: HWND, panel: HWND, area: RECT, r: RectPx) -> Resu
         ),
         "Escalar",
     )?;
+    set_contrast(view.0, enhanced)?;
     checked(MagSetWindowSource(view.0, source(r)), "Seleccionar origen")?;
     checked(
         (SetTimer(output, 1, 16, None) != 0) as i32,
@@ -334,6 +358,7 @@ unsafe fn run() -> Result<()> {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
     );
+    let mut enhanced = true;
     let mut mode = Mode::Idle;
     let mut area = RECT::default();
     let mut drag = None::<Drag>;
@@ -350,6 +375,14 @@ unsafe fn run() -> Result<()> {
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let plain = GetKeyState(VK_SHIFT as i32) >= 0 && GetKeyState(VK_MENU as i32) >= 0;
             if plain {
+                if !ctrl && m.wParam == 0x43 {
+                    if let Some(v) = &view {
+                        match set_contrast(v.0, !enhanced) {
+                            Ok(()) => enhanced = !enhanced,
+                            Err(error) => eprintln!("{error}"),
+                        }
+                    }
+                }
                 command = match (ctrl, m.wParam) {
                     (true, 0x51) => Some(Command::Select),
                     (true, 0x57) => Some(Command::Zoom),
@@ -419,7 +452,7 @@ unsafe fn run() -> Result<()> {
                     InvalidateRect(overlay.0, null(), 1);
                 }
                 if next == Mode::Magnifying {
-                    match start_output(output.0, launcher.0, area, SELECTION.get()) {
+                    match start_output(output.0, launcher.0, area, SELECTION.get(), enhanced) {
                         Ok(v) => {
                             SetWindowLongPtrW(launcher.0, GWLP_HWNDPARENT, output.0 as isize);
                             view = Some(v);

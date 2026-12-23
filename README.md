@@ -14,3 +14,5 @@ Los controles de teclado son locales a las ventanas de Lupa. El contenido proteg
 Ejecute `cargo test` para comprobar las transiciones y las coordenadas. En el escritorio, pruebe la selección y el zoom con escalado del 125 % y del 150 %, compruebe que la imagen en movimiento se amplía sin reflejar la salida y verifique que las combinaciones conservan su comportamiento habitual cuando otra aplicación tiene el foco.
 
 El panel móvil **Control de Lupa** permanece visible durante la selección y el zoom. Pulse **Cerrar Lupa** o la **X** del panel para terminar la aplicación.
+
+Durante el zoom, pulse **C** para alternar entre el contraste realzado y los colores originales. El realce se activa al abrir Lupa y conserva su ajuste durante la sesión.
