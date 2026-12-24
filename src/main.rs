@@ -15,6 +15,14 @@ use windows_sys::{
     },
 };
 const CLOSE_BUTTON_ID: usize = 101;
+const RATIOS: &[(&str, Option<(i32, i32)>)] = &[
+    ("Libre", None),
+    ("16:9", Some((16, 9))),
+    ("4:3", Some((4, 3))),
+    ("1:1", Some((1, 1))),
+    ("3:2", Some((3, 2))),
+    ("9:16", Some((9, 16))),
+];
 type Result<T> = std::result::Result<T, String>;
 fn checked(ok: i32, action: &str) -> Result<()> {
     if ok == 0 {
@@ -173,13 +181,73 @@ impl Drag {
             }
         }
     }
-    fn rect(&self, p: (i32, i32)) -> RectPx {
+    fn rect(&self, p: (i32, i32), ratio: Option<(i32, i32)>, area: RECT) -> RectPx {
+        if let Some((w, h)) = ratio {
+            let (x, y) = self.anchor;
+            let dx = self.fixed_x.unwrap_or(p.0) - x;
+            let dy = self.fixed_y.unwrap_or(p.1) - y;
+            let room_x = if dx < 0 {
+                x - area.left
+            } else {
+                area.right - x
+            };
+            let room_y = if dy < 0 {
+                y - area.top
+            } else {
+                area.bottom - y
+            };
+            let horizontal = dx.abs() / w;
+            let vertical = dy.abs() / h;
+            let scale = if self.fixed_x.is_some() {
+                vertical
+            } else if self.fixed_y.is_some() {
+                horizontal
+            } else {
+                horizontal.max(vertical)
+            }
+            .min(room_x / w)
+            .min(room_y / h);
+            let width = scale * w;
+            let height = scale * h;
+            return RectPx::between(
+                self.anchor,
+                (
+                    x + if dx < 0 { -width } else { width },
+                    y + if dy < 0 { -height } else { height },
+                ),
+            );
+        }
         RectPx::between(
             self.anchor,
             (self.fixed_x.unwrap_or(p.0), self.fixed_y.unwrap_or(p.1)),
         )
     }
 }
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_ratio_survives_reverse_drag_and_edge_resize_at_monitor_boundary() {
+        let area = RECT {
+            left: -200,
+            top: 0,
+            right: 0,
+            bottom: 120,
+        };
+        let ratio = Some((16, 9));
+        let drag = Drag::start(RectPx::default(), (-20, 100));
+        let r = drag.rect((-200, 0), ratio, area);
+        assert_eq!((r.x, r.y, r.width, r.height), (-196, 1, 176, 99));
+        let edge = Drag::start(r, (-20, 50));
+        let resized = edge.rect((-112, 50), ratio, area);
+        assert_eq!(
+            (resized.x, resized.y, resized.width, resized.height),
+            (-196, 1, 80, 45)
+        );
+    }
+}
+
 // Keep middle gray stable while increasing the separation between tones.
 fn contrast_effect(enhanced: bool) -> MAGCOLOREFFECT {
     let gain = if enhanced { 1.08 } else { 1.0 };
@@ -303,6 +371,27 @@ unsafe fn run() -> Result<()> {
         0,
         launcher.0,
     )?;
+    let ratio_label = window(
+        w!("STATIC"),
+        "Proporción",
+        WS_CHILD | WS_VISIBLE,
+        0,
+        launcher.0,
+    )?;
+    let ratios = window(
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+        0,
+        launcher.0,
+    )?;
+    for (label, _) in RATIOS {
+        checked(
+            (SendMessageW(ratios.0, CB_ADDSTRING, 0, wide(label).as_ptr() as isize) >= 0) as i32,
+            "Añadir proporción",
+        )?;
+    }
+    SendMessageW(ratios.0, CB_SETCURSEL, 0, 0);
     SetWindowLongPtrW(close.0, GWLP_ID, CLOSE_BUTTON_ID as isize);
     let dpi = GetDpiForWindow(launcher.0) as i32;
     let px = |dip: i32| (dip * dpi + 48) / 96;
@@ -313,7 +402,7 @@ unsafe fn run() -> Result<()> {
             0,
             0,
             px(320),
-            px(100),
+            px(140),
             SWP_NOMOVE | SWP_NOACTIVATE,
         ),
         "Dimensionar panel",
@@ -321,6 +410,14 @@ unsafe fn run() -> Result<()> {
     checked(
         MoveWindow(help.0, px(8), px(6), px(160), px(45), 1),
         "Mostrar instrucciones",
+    )?;
+    checked(
+        MoveWindow(ratio_label.0, px(8), px(58), px(95), px(25), 1),
+        "Mostrar etiqueta de proporción",
+    )?;
+    checked(
+        MoveWindow(ratios.0, px(106), px(54), px(125), px(190), 1),
+        "Mostrar proporciones",
     )?;
     checked(
         MoveWindow(close.0, px(176), px(7), px(122), px(38), 1),
@@ -359,6 +456,7 @@ unsafe fn run() -> Result<()> {
         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
     );
     let mut enhanced = true;
+    let mut ratio = None;
     let mut mode = Mode::Idle;
     let mut area = RECT::default();
     let mut drag = None::<Drag>;
@@ -413,7 +511,7 @@ unsafe fn run() -> Result<()> {
                 drag = Some(Drag::start(SELECTION.get(), p))
             }
             if let Some(d) = &drag {
-                SELECTION.set(d.rect(p));
+                SELECTION.set(d.rect(p, ratio, area));
                 InvalidateRect(overlay.0, null(), 0);
             }
             if m.message == WM_LBUTTONUP {
@@ -438,6 +536,9 @@ unsafe fn run() -> Result<()> {
                 }
                 if next == Mode::Sampling {
                     if mode == Mode::Idle {
+                        ratio = RATIOS
+                            .get(SendMessageW(ratios.0, CB_GETCURSEL, 0, 0) as usize)
+                            .and_then(|entry| entry.1);
                         area = monitor()?;
                         SELECTION.set(RectPx {
                             x: area.left,
@@ -477,6 +578,7 @@ unsafe fn run() -> Result<()> {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                     );
                 }
+                EnableWindow(ratios.0, (next == Mode::Idle) as i32);
                 mode = next;
             }
         }
