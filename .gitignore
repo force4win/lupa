@@ -10,3 +10,5 @@
 
 # Copias de seguridad de rustfmt
 **/*.rs.bk
+/design-qa.md
+/design-options
