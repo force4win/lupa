@@ -314,6 +314,7 @@ unsafe fn position(h: HWND, r: RECT) -> Result<()> {
 }
 struct Drag {
     anchor: (i32, i32),
+    moving: Option<RectPx>,
     fixed_x: Option<i32>,
     fixed_y: Option<i32>,
 }
@@ -321,9 +322,10 @@ impl Drag {
     fn start(r: RectPx, p: (i32, i32)) -> Self {
         let (right, bottom) = (r.x + r.width, r.y + r.height);
         let opposite = |v: i32, lo: i32, hi: i32| {
-            if (v - lo).abs() <= 5 {
+            let margin = 5.min((hi - lo) / 3);
+            if (v - lo).abs() <= margin {
                 Some(hi)
-            } else if (v - hi).abs() <= 5 {
+            } else if (v - hi).abs() <= margin {
                 Some(lo)
             } else {
                 None
@@ -340,18 +342,28 @@ impl Drag {
         {
             Self {
                 anchor: (x.unwrap_or(r.x), y.unwrap_or(r.y)),
+                moving: None,
                 fixed_x: x.is_none().then_some(right),
                 fixed_y: y.is_none().then_some(bottom),
             }
         } else {
             Self {
                 anchor: p,
+                moving: (r.valid() && p.0 > r.x && p.0 < right && p.1 > r.y && p.1 < bottom)
+                    .then_some(r),
                 fixed_x: None,
                 fixed_y: None,
             }
         }
     }
     fn rect(&self, p: (i32, i32), ratio: Option<(i32, i32)>, area: RECT) -> RectPx {
+        if let Some(r) = self.moving {
+            return RectPx {
+                x: (r.x + (p.0 - self.anchor.0)).clamp(area.left, area.right - r.width),
+                y: (r.y + (p.1 - self.anchor.1)).clamp(area.top, area.bottom - r.height),
+                ..r
+            };
+        }
         let end = (self.fixed_x.unwrap_or(p.0), self.fixed_y.unwrap_or(p.1));
         let Some((w, h)) = ratio else { return RectPx::between(self.anchor, end) };
         let (x, y) = self.anchor;
@@ -380,6 +392,24 @@ impl Drag {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[test]
+    fn move_preserves_size_and_grab_offset_until_monitor_edge() {
+        let area = RECT { left: -200, top: 0, right: 0, bottom: 120 };
+        for (w, h) in [(64, 36), (8, 8)] {
+            let r = RectPx { x: -150, y: 20, width: w, height: h };
+            let grab = (r.x + w / 2, r.y + h / 2);
+            let drag = Drag::start(r, grab);
+            for (p, x, y) in [
+                (grab, r.x, r.y),
+                ((grab.0 + 10, grab.1 + 15), r.x + 10, r.y + 15),
+                ((0, 120), -w, 120 - h),
+                ((-200, 0), -200, 0),
+            ] {
+                assert_eq!(drag.rect(p, Some((16, 9)), area), RectPx { x, y, ..r });
+            }
+        }
+    }
 
     #[test]
     fn resize_and_reverse_drag_respect_ratio_and_monitor() {
@@ -495,6 +525,7 @@ unsafe fn run() -> Result<()> {
     for (class, proc) in [
         (w!("LupaHost"), procedure as WindowProc),
         (w!("LupaSelector"), overlay_proc as WindowProc),
+        (w!("LupaEntrada"), DefWindowProcW as WindowProc),
     ] {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(proc),
@@ -547,12 +578,17 @@ unsafe fn run() -> Result<()> {
         SendMessageW(launcher.0, WM_SETICON, ICON_SMALL as usize, app_icon as isize);
     }
 
+    // The visual overlay has a cutout. Its nearly transparent owner receives
+    // clicks inside that cutout and shares the overlay's monitor coordinates.
+    let input = window(w!("LupaEntrada"), "", WS_POPUP,
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW, null_mut())?;
+    checked(SetLayeredWindowAttributes(input.0, 0, 1, LWA_ALPHA), "Preparar arrastre")?;
     let overlay = window(
         w!("LupaSelector"),
         "Seleccionar",
         WS_POPUP,
         WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-        null_mut(),
+        input.0,
     )?;
     let output = window(
         w!("LupaHost"),
@@ -678,7 +714,7 @@ unsafe fn run() -> Result<()> {
             }
         }
         if mode == Mode::Sampling
-            && m.hwnd == overlay.0
+            && (m.hwnd == overlay.0 || m.hwnd == input.0)
             && matches!(m.message, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP)
         {
             let p = (
@@ -686,7 +722,7 @@ unsafe fn run() -> Result<()> {
                 (area.top + ((m.lParam >> 16) as i16 as i32)).clamp(area.top, area.bottom),
             );
             if m.message == WM_LBUTTONDOWN {
-                SetCapture(overlay.0);
+                SetCapture(m.hwnd);
                 drag = Some(Drag::start(SELECTION.get(), p))
             }
             if let Some(d) = &drag {
@@ -714,6 +750,7 @@ unsafe fn run() -> Result<()> {
                     ReleaseCapture();
                     drag = None;
                     ShowWindow(overlay.0, SW_HIDE);
+                    ShowWindow(input.0, SW_HIDE);
                 }
                 if next == Mode::Sampling {
                     if mode == Mode::Idle {
@@ -727,6 +764,8 @@ unsafe fn run() -> Result<()> {
                         });
                     }
                     SetWindowLongPtrW(launcher.0, GWLP_HWNDPARENT, overlay.0 as isize);
+                    position(input.0, area)?;
+                    ShowWindow(input.0, SW_SHOWNOACTIVATE);
                     position(overlay.0, area)?;
                     ShowWindow(overlay.0, SW_SHOW);
                     SetForegroundWindow(overlay.0);

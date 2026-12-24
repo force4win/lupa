@@ -465,7 +465,7 @@ pub unsafe fn paint_panel(dc: HDC, rc: RECT, args: &PanelPaintArgs) -> PanelLayo
     select_font(dc, fonts.body);
     let hint = match args.mode {
         ModeLabel::Idle => "Pulsa Seleccionar o Ctrl+Q para delimitar un área.",
-        ModeLabel::Sampling => "Arrastra para delimitar. Ajusta bordes y esquinas.",
+        ModeLabel::Sampling => "Arrastra dentro para mover; desde el borde para ajustar.",
         ModeLabel::Magnifying => "Ctrl+Q reajusta · Esc o F3 salen del zoom · C cambia contraste.",
     };
     text_out(dc, pad, y, hint, pal.muted);
