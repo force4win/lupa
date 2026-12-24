@@ -43,7 +43,7 @@ impl PanelLayout {
 pub fn panel_layout(dpi: i32) -> PanelLayout {
     let px = |dip: i32| (dip * dpi + 48) / 96;
     let w = px(380);
-    let h = px(284);
+    let h = px(324);
     let pad = px(16);
     let gap = px(8);
     let btn_h = px(40);
@@ -527,6 +527,8 @@ pub unsafe fn paint_panel(dc: HDC, rc: RECT, args: &PanelPaintArgs) -> PanelLayo
 
     // ── theme / contrast row (already in layout.theme / contrast) ──
     let theme_r = layout.theme;
+    select_font(dc, fonts.body);
+    text_out(dc, pad, theme_r.top - (30 * args.dpi + 48) / 96, "Proporción", pal.text);
     let contrast_r = layout.contrast;
     let theme_hover = args.hovered == BTN_THEME;
     let contrast_hover = args.hovered == BTN_CONTRAST;

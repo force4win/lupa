@@ -20,6 +20,10 @@ use windows_sys::{
     },
 };
 type Result<T> = std::result::Result<T, String>;
+const RATIOS: &[(&str, Option<(i32, i32)>)] = &[
+    ("Libre", None), ("16:9", Some((16, 9))), ("4:3", Some((4, 3))),
+    ("1:1", Some((1, 1))), ("3:2", Some((3, 2))), ("9:16", Some((9, 16))),
+];
 fn checked(ok: i32, action: &str) -> Result<()> {
     if ok == 0 {
         Err(format!("{action}: {}", std::io::Error::last_os_error()))
@@ -238,7 +242,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, w: usize, l: isize)
         }
         _ => {}
     }
-    procedure(hwnd, msg, w, l)
+    DefWindowProcW(hwnd, msg, w, l)
 }
 
 struct Window(HWND);
@@ -347,14 +351,57 @@ impl Drag {
             }
         }
     }
-    fn rect(&self, p: (i32, i32)) -> RectPx {
-        RectPx::between(
-            self.anchor,
-            (self.fixed_x.unwrap_or(p.0), self.fixed_y.unwrap_or(p.1)),
-        )
+    fn rect(&self, p: (i32, i32), ratio: Option<(i32, i32)>, area: RECT) -> RectPx {
+        let end = (self.fixed_x.unwrap_or(p.0), self.fixed_y.unwrap_or(p.1));
+        let Some((w, h)) = ratio else { return RectPx::between(self.anchor, end) };
+        let (x, y) = self.anchor;
+        let (dx, dy) = (end.0 - x, end.1 - y);
+        let room_x = if dx < 0 { x - area.left } else { area.right - x };
+        let room_y = if dy < 0 { y - area.top } else { area.bottom - y };
+        let horizontal = dx.abs() / w;
+        let vertical = dy.abs() / h;
+        let scale = if self.fixed_x.is_some() {
+            vertical
+        } else if self.fixed_y.is_some() {
+            horizontal
+        } else {
+            horizontal.max(vertical)
+        };
+        let scale = scale.min(room_x / w).min(room_y / h);
+        let width = scale * w;
+        let height = scale * h;
+        RectPx::between(self.anchor, (
+            x + if dx < 0 { -width } else { width },
+            y + if dy < 0 { -height } else { height },
+        ))
     }
 }
 // Keep middle gray stable while increasing the separation between tones.
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn resize_and_reverse_drag_respect_ratio_and_monitor() {
+        let area = RECT { left: -200, top: 0, right: 0, bottom: 120 };
+        let drag = Drag::start(RectPx::default(), (-20, 100));
+        let free = drag.rect((-200, 0), None, area);
+        assert_eq!((free.width, free.height), (180, 100));
+        for &(_, ratio) in &RATIOS[1..] {
+            let (w, h) = ratio.unwrap();
+            let r = drag.rect((-200, 0), ratio, area);
+            assert!(r.valid() && r.x >= area.left && r.y >= area.top);
+            assert_eq!((r.x + r.width, r.y + r.height), drag.anchor);
+            assert_eq!(r.width * h, r.height * w);
+            let edge = Drag::start(r, (-20, r.y + r.height / 2));
+            let resized = edge.rect((r.x + r.width / 2, 50), ratio, area);
+            assert_eq!((resized.x, resized.y), (r.x, r.y));
+            assert!(resized.valid() && resized.width < r.width);
+            assert_eq!(resized.width * h, resized.height * w);
+        }
+    }
+}
+
 fn contrast_effect(enhanced: bool) -> MAGCOLOREFFECT {
     let gain = if enhanced { 1.08 } else { 1.0 };
     let offset = (1.0 - gain) * 0.5;
@@ -463,12 +510,20 @@ unsafe fn run() -> Result<()> {
     let launcher = window(
         w!("LupaHost"),
         "Control de Lupa",
-        WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+        WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         WS_EX_APPWINDOW,
         null_mut(),
     )?;
     let dpi = GetDpiForWindow(launcher.0) as i32;
     let layout = paint::panel_layout(dpi);
+    let ratios = window(w!("COMBOBOX"), "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32, 0, launcher.0)?;
+    for (label, _) in RATIOS {
+        checked((SendMessageW(ratios.0, CB_ADDSTRING, 0, wide(label).as_ptr() as isize) >= 0) as i32, "Añadir proporción")?;
+    }
+    SendMessageW(ratios.0, CB_SETCURSEL, 0, 0);
+    let px = |dip: i32| (dip * dpi + 48) / 96;
+    checked(MoveWindow(ratios.0, layout.contrast.left, layout.theme.top - px(38),
+        layout.contrast.right - layout.contrast.left, px(180), 1), "Mostrar proporciones")?;
     // Park the panel in the lower-left of the work area so it never covers the cursor work.
     let mut work = RECT::default();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
@@ -538,6 +593,7 @@ unsafe fn run() -> Result<()> {
     MODE.set(Mode::Idle);
     let mut area = RECT::default();
     let mut drag = None::<Drag>;
+    let mut ratio = None;
     let mut view = None::<Window>;
     let mut m = MSG::default();
     loop {
@@ -634,7 +690,7 @@ unsafe fn run() -> Result<()> {
                 drag = Some(Drag::start(SELECTION.get(), p))
             }
             if let Some(d) = &drag {
-                SELECTION.set(d.rect(p));
+                SELECTION.set(d.rect(p, ratio, area));
                 InvalidateRect(overlay.0, null(), 0);
                 update_overlay_region(overlay.0);
                 repaint_panel(launcher.0);
@@ -662,6 +718,8 @@ unsafe fn run() -> Result<()> {
                 if next == Mode::Sampling {
                     if mode == Mode::Idle {
                         area = monitor()?;
+                        let index = SendMessageW(ratios.0, CB_GETCURSEL, 0, 0) as usize;
+                        ratio = RATIOS.get(index).and_then(|entry| entry.1);
                         SELECTION.set(RectPx {
                             x: area.left,
                             y: area.top,
@@ -702,6 +760,7 @@ unsafe fn run() -> Result<()> {
                     );
                 }
                 mode = next;
+                EnableWindow(ratios.0, (mode == Mode::Idle) as i32);
                 MODE.set(mode);
                 repaint_panel(launcher.0);
             }
